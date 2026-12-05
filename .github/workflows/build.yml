@@ -170,6 +170,32 @@ jobs:
           fi
           "${ISOLATE[@]}" env HOME="$WORK/home" \
             XDG_DATA_HOME="$WORK/home/.local/share" "$WORK/run.sh" --version
+          # --version only exercises the CLI. The GUI closure is imported on
+          # the first `tg-dl gui`, which is too late to catch a wheel that was
+          # never vendored. Find the venv run.sh populated -- the system one
+          # under the extracted /opt, or the per-user fallback -- and import
+          # the GUI packages from it under the SAME isolation.
+          VENV=""
+          for CANDIDATE in \
+            "$WORK/root/opt/telegram-downloader/.venv" \
+            "$WORK/home/.local/share/telegram-downloader/.venv"; do
+            if [ -x "$CANDIDATE/bin/python" ]; then
+              VENV="$CANDIDATE"
+              break
+            fi
+          done
+          if [ -z "$VENV" ]; then
+            echo "::error::offline .deb probe: run.sh created no usable venv; the GUI dependency set cannot be verified." >&2
+            exit 1
+          fi
+          echo "offline GUI import probe via $VENV"
+          if ! "${ISOLATE[@]}" env HOME="$WORK/home" \
+                XDG_DATA_HOME="$WORK/home/.local/share" \
+                "$VENV/bin/python" -c \
+                'import flet_desktop, rich, cryptg; print("offline GUI imports OK:", flet_desktop.__file__, rich.__file__, cryptg.__file__)'; then
+            echo "::error::The .deb's offline venv cannot import flet_desktop, rich and cryptg with networking disabled. The vendored wheel set is incomplete or unusable on this interpreter; the GUI would reach PyPI on the user's device." >&2
+            exit 1
+          fi
           rm -rf "$WORK"
       # Checksums are generated in the `release` job, not here: this job both
       # produces the artifact and signs the statement about it, which binds the
@@ -218,6 +244,44 @@ jobs:
             echo "no APK upload key configured; shipping an unsigned .apk" >> "$GITHUB_STEP_SUMMARY"
           fi
       - run: chmod +x scripts/build-apk.sh && ./scripts/build-apk.sh
+      # `flet build apk` hands the dependency list to serious_python, which
+      # resolves it WITHOUT --require-hashes. The only proof that the shipped
+      # APK is self-contained is the payload itself, so inspect it before
+      # signing or uploading. Discover the filename by glob: flet names the
+      # artifact, and the rename below is what makes it versioned later.
+      - name: Verify the APK bundles the Python runtime closure
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          APKS=(dist/apk/*.apk)
+          [ "${#APKS[@]}" -eq 1 ] || {
+            echo "::error::expected exactly 1 built APK, found ${#APKS[@]}: ${APKS[*]}" >&2
+            exit 1
+          }
+          APK="${APKS[0]}"
+          ZIP="$RUNNER_TEMP/sitepackages.zip"
+          if ! unzip -p "$APK" assets/sitepackages.zip > "$ZIP"; then
+            echo "::error::$APK has no assets/sitepackages.zip entry; the APK cannot be self-contained." >&2
+            exit 1
+          fi
+          if [ ! -s "$ZIP" ] || ! unzip -tqq "$ZIP"; then
+            echo "::error::$APK's assets/sitepackages.zip is empty or corrupt." >&2
+            exit 1
+          fi
+          # serious_python unpacks import packages at the archive root, so
+          # the first path component is each distribution's import name.
+          TOP="$(unzip -Z1 "$ZIP" | sed 's#/.*##' | sort -u)"
+          echo "APK bundles these top-level Python packages:"
+          printf '%s\n' "$TOP"
+          MISSING=""
+          for dep in telethon pyaes pyasn1 rsa; do
+            grep -Fxq "$dep" <<<"$TOP" || MISSING="$MISSING $dep"
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::error::$APK's assets/sitepackages.zip is missing required distributions:$MISSING. The APK would have to install packages on the user's device." >&2
+            exit 1
+          fi
+          echo "Telethon closure (telethon, pyaes, pyasn1, rsa) is bundled offline."
       - name: Rename APK to versioned release name
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
