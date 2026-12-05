@@ -32,9 +32,10 @@ class DepStatus:
 
     def install_for_current_os(self) -> str:
         sysname = platform.system().lower()
-        # Termux/Android reports Linux; detect via PREFIX env.
-        import os
-        if "com.termux" in os.environ.get("PREFIX", ""):
+        # A phone reports Linux to Python, so `platform.system()` cannot tell
+        # it from a desktop. Both the Android runtime (ANDROID_PRIVATE) and
+        # Termux (PREFIX) are recognised; neither offers pip to a normal user.
+        if _on_android():
             return self.install_android or self.install_linux
         if sysname == "darwin":
             return self.install_macos
@@ -45,6 +46,21 @@ class DepStatus:
 
 def _has_module(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
+
+
+def _on_android() -> bool:
+    """Whether this is an Android phone, not a desktop that says 'Linux'.
+
+    The APK's Python is embedded (serious_python), so CPython has no
+    `getandroidapilevel`; the Android runtime still sets ANDROID_PRIVATE
+    in every app, and Termux sets PREFIX. ANDROID_ROOT is deliberately
+    NOT used: it names the SDK directory and is set on build machines.
+    """
+    import os
+    if hasattr(sys, "getandroidapilevel"):
+        return True
+    return bool(os.environ.get("ANDROID_PRIVATE")
+                or "com.termux" in os.environ.get("PREFIX", ""))
 
 
 def check_all() -> list[DepStatus]:
@@ -96,11 +112,12 @@ def check_all() -> list[DepStatus]:
         name="telethon (required)",
         ok=_has_module("telethon"),
         version=telethon_ver,
-        hint="Python Telegram client library.",
-        install_linux="pip install -U telethon",
-        install_macos="pip install -U telethon",
-        install_windows="pip install -U telethon",
-        install_android="pip install -U telethon",
+        hint=("Python Telegram client library. Bundled in the distributed build; "
+              "nothing to install."),
+        install_linux="Bundled in the .deb/.apk. From source: pip install -U telethon",
+        install_macos="Bundled in the distributed build. From source: pip install -U telethon",
+        install_windows="Bundled in the distributed build. From source: pip install -U telethon",
+        install_android="Bundled in the APK; phones cannot install Python packages",
         required=True,
     ))
 
@@ -109,11 +126,12 @@ def check_all() -> list[DepStatus]:
         name="cryptg (optional, faster transfers)",
         ok=_has_module("cryptg"),
         version="",
-        hint="Recommended by Telethon for faster crypto; app works without it.",
-        install_linux="pip install -U cryptg",
-        install_macos="pip install -U cryptg",
-        install_windows="pip install -U cryptg",
-        install_android="pip install -U cryptg",
+        hint=("Faster crypto. Bundled as a prebuilt binary in the .deb; the APK "
+              "uses Telethon's bundled pure-Python crypto."),
+        install_linux="Bundled prebuilt in the .deb; from source: pip install -U cryptg",
+        install_macos="Bundled in the distributed build. From source: pip install -U cryptg",
+        install_windows="Bundled in the distributed build. From source: pip install -U cryptg",
+        install_android="Bundled in the APK; phones cannot install Python packages",
     ))
 
     # flet (GUI only)
@@ -121,11 +139,12 @@ def check_all() -> list[DepStatus]:
         name="flet (GUI only)",
         ok=_has_module("flet"),
         version="",
-        hint="Needed only for `tg-dl gui`. CLI works without it.",
-        install_linux="pip install -U 'telegram-downloader[gui]'",
-        install_macos="pip install -U 'telegram-downloader[gui]'",
-        install_windows="pip install -U 'telegram-downloader[gui]'",
-        install_android="pip install -U 'telegram-downloader[gui]'",
+        hint=("Needed only for `tg-dl gui`; flet and flet-desktop are both "
+              "bundled, so the GUI never fetches a package at runtime."),
+        install_linux="Bundled in the .deb. From source: pip install -U 'telegram-downloader[gui]'",
+        install_macos="Bundled in the distributed build. From source: pip install -U 'telegram-downloader[gui]'",
+        install_windows="Bundled in the distributed build. From source: pip install -U 'telegram-downloader[gui]'",
+        install_android="Bundled in the APK; phones cannot install Python packages",
     ))
     return results
 
