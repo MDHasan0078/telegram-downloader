@@ -64,6 +64,20 @@ jobs:
       # --no-build-isolation: the backend is the pinned setuptools installed
       # above, not one pip downloads and executes at this point.
       - run: pip install --no-build-isolation --no-deps -e . && python -m pytest -q
+      # The design tokens live once, in gtk/tokens.py, and the Android theme's
+      # numeric tokens are GENERATED from that file. Without this check, a
+      # palette change in the Python source and a hand-edited Kotlin copy drift
+      # apart silently, and the two apps end up a shade apart in colour with
+      # nothing to say so. `--check` fails if the checked-in Kotlin is stale.
+      - name: Check the Android theme is generated from the GTK tokens
+        run: python scripts/gen_android_theme.py --check
+      # A reserved step key nested inside a `with:` makes GitHub reject the
+      # WHOLE workflow: the run then fails with zero jobs, and the reason
+      # appears only in the web UI. An `env:` block under `with:` did exactly
+      # that, and the pipeline looked broken for a reason nobody could read.
+      # This checks every action step before the run does.
+      - name: Check the workflow's action steps
+        run: python scripts/check_workflow_inputs.py
       # The updater was dead for weeks because CI signed with GPG (.asc) while
       # the app fetched Ed25519 (.sig), and nothing caught it until a user
       # tried to install. This fails the run HERE instead: the key in the
@@ -174,8 +188,11 @@ jobs:
       # Checksums are generated in the `release` job, not here: this job both
       # produces the artifact and signs the statement about it, which binds the
       # checksum to nothing.
+      #
+      # Uploaded on branch pushes too, not only on tags: the deb-environment
+      # job downloads this artifact to test the INSTALLED package, and a
+      # branch push is exactly when that is worth running.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: deb
           path: |
@@ -201,6 +218,12 @@ jobs:
         with: { python-version: "3.12" }
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with: { distribution: temurin, java-version: "17" }
+      # rsvg-convert rasterises the app's SVG icon into the PNG that flet
+      # can actually use. Without it flet silently falls back to Flutter's
+      # default icon, so the package would ship with the wrong icon and
+      # nothing would say so. The build script fails if this is missing.
+      - name: Install the SVG rasteriser
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq librsvg2-bin
       - name: Pin build timestamps
         run: echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
       # build-apk.sh installs Flet itself from requirements-flet.lock with
@@ -217,7 +240,14 @@ jobs:
           else
             echo "no APK upload key configured; shipping an unsigned .apk" >> "$GITHUB_STEP_SUMMARY"
           fi
-      - run: chmod +x scripts/build-apk.sh && ./scripts/build-apk.sh
+      # One invocation builds BOTH the released APK (arm64-v8a) and the
+      # emulator's (x86_64). They have to be one invocation: the script
+      # clears build/ and dist/ at the top, so a second run would throw
+      # away the first one's output.
+      - name: Build the APKs
+        env:
+          APK_BUILD_EMULATOR: "1"
+        run: chmod +x scripts/build-apk.sh && ./scripts/build-apk.sh
       - name: Rename APK to versioned release name
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -251,12 +281,415 @@ jobs:
             --out "${APK[0]}" "${APK[0]}.aligned"
           rm -f "${APK[0]}.aligned" "$RUNNER_TEMP/upload.jks"
           "$BT/apksigner" verify --verbose --print-certs "${APK[0]}"
+      # The emulator's own APK: the released one is arm64-v8a only, and an
+      # arm64-only package cannot be installed on an x86_64 emulator.
+      - name: Upload the emulator APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-emulator
+          path: |
+            dist/apk-emulator/*.apk
+      # Uploaded on branch pushes too, for the same reason as the .deb: the
+      # apk-emulator job installs this artifact on a real Android runtime.
+      # Signing is still tag-only, so a branch build is an unsigned .apk.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: apk
           path: |
             dist/apk/*.apk
+
+  # ------------------------------------------------------------ deb-environment
+  # The .deb in ITS OWN environment.
+  #
+  # The suite tests the repository; this job tests the ARTIFACT, installed the
+  # way a user installs it. That difference is not academic: the .deb is built
+  # to be hermetic (--no-index, --require-hashes, "no PyPI, ever") and the GUI
+  # was silently breaking that rule -- flet reaches for PyPI at first launch
+  # when the desktop client is missing, pulling flet-web + fastapi + starlette
+  # + uvicorn UNPINNED, and then crashing on
+  # "FastAPI.__init__() got an unexpected keyword argument 'openapi_prefix'".
+  # 164 green tests and a green .deb build never saw it, because nothing ever
+  # ran the installed artifact.
+  deb-environment:
+    needs: [deb]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the .deb
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deb
+          path: dist
+      - name: Install the distro GTK the package now depends on
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-gi gir1.2-gtk-4.0 \
+            adwaita-icon-theme xdg-utils xvfb imagemagick
+      - name: Start a virtual display
+        run: |
+          # GTK needs a display. The runner has none, and "Gtk couldn't be
+          # initialized" is a CRASH as far as the app is concerned, so the
+          # job has to give it one -- exactly as a real desktop does.
+          Xvfb :99 -screen 0 1400x900x24 >/dev/null 2>&1 &
+          for _ in $(seq 1 20); do
+            [ -e /tmp/.X11-unix/X99 ] && break
+            sleep 0.5
+          done
+          [ -e /tmp/.X11-unix/X99 ] || { echo "Xvfb did not start"; exit 1; }
+          echo "Xvfb is up on :99"
+      - name: Install the artifact and run it offline
+        run: |
+          set -uo pipefail
+          WORK="$RUNNER_TEMP/deb-env"
+          rm -rf "$WORK"; mkdir -p "$WORK"
+          dpkg-deb -x dist/*.deb "$WORK/root"
+          APP="$WORK/root/opt/telegram-downloader"
+          sed "s#^APP=/opt/telegram-downloader#APP=$APP#" \
+            "$APP/run.sh" > "$WORK/run.sh"
+          chmod +x "$WORK/run.sh"
+          # No network at all, so anything that reaches for PyPI fails loudly
+          # instead of quietly downloading 26 MB.
+          if unshare -rn true 2>/dev/null; then
+            ISOLATE=(unshare -rn)
+          else
+            export http_proxy=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1
+            ISOLATE=()
+          fi
+          echo "--- the CLI, offline ---"
+          "${ISOLATE[@]}" env HOME="$WORK/home" \
+            XDG_DATA_HOME="$WORK/home/.local/share" "$WORK/run.sh" --version
+          echo "--- the GUI, offline ---"
+          set +e
+          # DISPLAY points at the Xvfb above, so GTK can open a real window.
+          # The GUI is a GUI: it does not exit on its own, so it is stopped
+          # by the timeout -- and being stopped by the timeout is the
+          # SUCCESS case, because it means it was still up.
+          "${ISOLATE[@]}" env HOME="$WORK/home" \
+            XDG_DATA_HOME="$WORK/home/.local/share" DISPLAY=:99 \
+            PATH="/usr/bin:/bin" timeout 60 "$WORK/run.sh" gui \
+            > "$WORK/gui.log" 2>&1 &
+          GUI_PID=$!
+          sleep 25
+          # Grab the display while the app is up.
+          import -display :99 -window root "$WORK/gui.png" 2>/dev/null || true
+          wait $GUI_PID
+          GUI_RC=$?
+          set -e
+          cat "$WORK/gui.log"
+          # Three things must hold: the app must not have reached the
+          # network (the .deb is built so that it cannot), it must not have
+          # died with a traceback, and it must have actually PAINTED a
+          # window.
+          #
+          # The markers below are pip's own, not the words "pip install":
+          # a message that names the pip command contains that string, and
+          # matching it would fail a correct run.
+          if grep -qiE "Downloading [a-z]|Collecting [a-z]|Installing collected packages|Successfully installed|Could not reach the index|openapi_prefix" \
+               "$WORK/gui.log"; then
+            echo "::error::the installed GUI tried to fetch something from PyPI"
+            exit 1
+          fi
+          if grep -qE "Traceback \(most recent call last\)" "$WORK/gui.log"; then
+            echo "::error::the installed GUI crashed"
+            exit 1
+          fi
+          # 124 is `timeout` reporting that the app was still running when
+          # it stopped it -- which is the point.
+          if [ "$GUI_RC" != "0" ] && [ "$GUI_RC" != "124" ]; then
+            echo "::error::the installed GUI exited $GUI_RC"
+            exit 1
+          fi
+          # Did it paint? A blank screen has one or two colours; a rendered
+          # app has thousands.
+          if [ ! -s "$WORK/gui.png" ]; then
+            echo "::error::no screenshot: the GUI never opened a window"
+            exit 1
+          fi
+          COLOURS="$(identify -format '%k' "$WORK/gui.png" 2>/dev/null || echo 0)"
+          echo "the screen has $COLOURS distinct colours"
+          if [ "$COLOURS" -lt 20 ]; then
+            echo "::error::the GUI window was blank (only $COLOURS colours)"
+            exit 1
+          fi
+          cp "$WORK/gui.png" "$GITHUB_WORKSPACE/deb-gui.png" || true
+          echo "GUI exited $GUI_RC without reaching the network, and painted a window"
+          # Every dialog in the GUI really opens.
+          #
+          # Painting a window is not enough to catch a broken dialog.
+          # GTK4 removed Gtk.Dialog.run() and Gtk.Widget.show_all(), and
+          # every dialog in this app used both -- so every one of them
+          # raised AttributeError the moment it was opened. The exception
+          # was swallowed by the button that raised it, so the symptom was
+          # not a crash: it was a button that did nothing at all. The app
+          # looked perfect and every dialog was broken.
+          echo "--- the dialogs ---"
+          HOME="$WORK/home" DISPLAY=:99 \
+            "$APP/.venv/bin/python" scripts/check-gtk-dialogs.py
+          rm -rf "$WORK"
+
+  # ------------------------------------------------------------ apk-emulator
+  # The .apk in ITS OWN environment: a real Android runtime.
+  #
+  # The published v1.3.2 APK was a red error screen on launch, because the
+  # APK's Python runtime had telethon in it and NO flet -- `flet build apk`
+  # installs [project].dependencies, and flet is an extra, so it was never
+  # installed and `import flet` died on the first line of the app. Nothing
+  # in the suite could see it, because nothing ever ran the .apk.
+  apk-emulator:
+    needs: [apk]
+    runs-on: ubuntu-latest
+    # An emulator that cannot boot, or an adb that cannot reach a device,
+    # must not hold the pipeline open forever.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the emulator APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apk-emulator
+          path: dist
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install ImageMagick
+        # The smoke script reads the screenshot it takes: how many distinct
+        # colours are on it, and how red it is. That is how "the app shows
+        # Flet's red error panel instead of its UI" becomes a build failure
+        # rather than something a human has to notice.
+        # Update the apt cache first: ubuntu-latest runners arrive with
+        # a stale index whose package URLs 404 (seen on the ghostscript
+        # delegate that ImageMagick pulls in). Installing without an update
+        # is a gamble that fails the whole release job when it happens.
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
+      - name: Boot an emulator and launch the app
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          script: .github/workflows/apk-smoke.sh
+          disable-animations: true
+      - name: Report the log
+        # The script already fails the job on a fatal error; this step only
+        # prints what was found. `timeout` because adb waits for a device
+        # that may not be there, and a job that hangs is worse than a job
+        # that fails.
+        if: always()
+        run: |
+          timeout 60 adb logcat -d -v brief 2>/dev/null \
+            | grep -iE "FATAL EXCEPTION|AndroidRuntime|Traceback \(most recent call last\)" \
+            | tail -40 || echo "(no fatal error in the log)"
+
+  # --------------------------------------------------------------- apk-native
+  # The NATIVE Android app: Kotlin/Compose over the SAME Python engine, with
+  # Chaquopy as the bridge. No socket, no HTTP, no Flutter.
+  #
+  # This does NOT replace the `apk` job above. That one builds the Flet/
+  # Flutter APK, and it is still the artifact the release publishes and the
+  # updater installs. This job builds the native APK and proves it runs on a
+  # real Android runtime. When the native app becomes the shipped artifact,
+  # the Flet job is removed DELIBERATELY in the same change -- the two are
+  # never left half-wired.
+  apk-native:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Chaquopy runs pip at BUILD time with a Python whose major.minor must
+      # match the app's. 3.12 is what requirements-runtime.lock pins, so the
+      # .apk and the .deb ship the same telethon.
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with: { python-version: "3.12" }
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with: { distribution: temurin, java-version: "17" }
+      - name: Set up the Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      - name: Install the SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;35.0.0"
+      # Chaquopy's pip installs pyaes from the vendored wheel set (it is
+      # published as an sdist only, and Chaquopy's pip will not build one),
+      # so those wheels are part of what this artifact is made of. Verify
+      # them before the build, exactly as scripts/build-apk.sh does for the
+      # Flet APK: a tampered or substituted wheel must abort the build, not
+      # be installed.
+      - name: Verify the vendored wheels
+        run: |
+          ( cd wheels && sha256sum -c --quiet SHA256SUMS )
+      # There is no Gradle wrapper in android/ (a wrapper needs a binary jar
+      # that cannot be reviewed), so the exact Gradle version is pinned here
+      # instead. AGP 8.13.2 needs Gradle 8.13 and JDK 17.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+        with:
+          gradle-version: "8.13"
+      # The version the app reports, stamped from the tag.
+      #
+      # The in-app updater compares this against the release it finds, so
+      # a build whose version is whatever the file happened to say would
+      # offer an update to itself, forever.
+      - name: Stamp version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION="${GITHUB_REF#refs/tags/v}"
+          grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"$VERSION" || { echo "bad tag version '$VERSION'"; exit 1; }
+          sed -i "s/^version = \".*\"/version = \"$VERSION\"/" pyproject.toml
+          sed -i "s/^__version__ = \".*\"/__version__ = \"$VERSION\"/" src/telegram_downloader/__init__.py
+          sed -i "s/^\( *\)versionName = \".*\"/\1versionName = \"$VERSION\"/" android/app/build.gradle.kts
+          grep -E "versionName = \"$VERSION\"" android/app/build.gradle.kts
+      # The emulator's APK: x86_64, because the released one is arm64-only
+      # and an arm64-only package cannot be installed on an x86_64 emulator.
+      #
+      # It is the RELEASE variant, not the debug one, and that is the
+      # point: R8 rewrites the whole app, so a rule that is wrong there
+      # fails only in the build nobody installs. The emulator has to
+      # test the artifact that ships.
+      - name: Build the native APK for the emulator (x86_64)
+        working-directory: android
+        run: gradle --no-daemon :app:assembleRelease -PtgdAbis=x86_64
+      # The release build is unsigned, and the emulator will not install
+      # an unsigned package. The debug key is not a secret -- it is on
+      # every Android developer's machine -- it is only here to make the
+      # package installable, so the SAME shrunk code can be run.
+      #
+      # It is signed HERE, immediately after its own build, because both
+      # ABIs are written to the SAME file in the build directory. Sign
+      # it later and you sign whichever build ran last and call it
+      # something else -- and the emulator cannot install an arm64
+      # package.
+      - name: Sign the emulator APK with a throwaway key
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          KS="$RUNNER_TEMP/debug.keystore"
+          keytool -genkeypair -keystore "$KS" -storepass android \
+            -alias androiddebugkey -keypass android -keyalg RSA \
+            -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" 2>/dev/null
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+            --ks "$KS" --ks-pass pass:android --key-pass pass:android \
+            --ks-key-alias androiddebugkey \
+            --out dist/telegram-downloader-native-release-x86_64.apk \
+            android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify \
+            dist/telegram-downloader-native-release-x86_64.apk
+      # The APK that would ship: arm64-v8a only. The other two ABIs were
+      # 80 MB of dead weight on a device that can only run one of them.
+      - name: Build the native APK that ships (arm64-v8a)
+        working-directory: android
+        run: gradle --no-daemon :app:assembleRelease -PtgdAbis=arm64-v8a
+      - name: Collect the APKs
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # Copied out NOW, for the same reason the emulator APK is signed
+          # now: the next build with a different ABI overwrites this
+          # file.
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk \
+             dist/telegram-downloader-native-release-arm64-v8a.apk
+          ls -la dist
+          # Each APK must be for the ABI it says it is. Both builds write
+          # to the same file, so a copy made in the wrong order ships the
+          # wrong architecture -- and an arm64 package cannot be
+          # installed on an x86_64 emulator, which fails as a mysterious
+          # "install failed" rather than as a wrong file.
+          unzip -l dist/telegram-downloader-native-release-x86_64.apk \
+            | grep -q "lib/x86_64/" \
+            || { echo "::error::the x86_64 APK has no x86_64 libraries"; exit 1; }
+          unzip -l dist/telegram-downloader-native-release-arm64-v8a.apk \
+            | grep -q "lib/arm64-v8a/" \
+            || { echo "::error::the arm64 APK has no arm64 libraries"; exit 1; }
+          # The size is a promise the project makes to the user, so it is
+          # checked rather than hoped for. 33 MB is what this was before
+          # R8; 40 MB is the ceiling, with room for the platform to grow.
+          SIZE=$(stat -c %s dist/telegram-downloader-native-release-arm64-v8a.apk)
+          echo "the release APK is $((SIZE / 1048576)) MB"
+          if [ "$SIZE" -gt 41943040 ]; then
+            echo "::error::the release APK is $((SIZE / 1048576)) MB, over the 40 MB ceiling"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-native-emulator
+          path: |
+            dist/telegram-downloader-native-release-x86_64.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-native
+          path: |
+            dist/telegram-downloader-native-release-arm64-v8a.apk
+
+  # --------------------------------------------------------- apk-native-emulator
+  # The native APK in ITS OWN environment: a real Android runtime.
+  #
+  # This is the check the whole test suite cannot do for this app: that
+  # Chaquopy starts, that the engine's config directory is one the engine
+  # ACCEPTS on Android, and that the Compose UI actually came up.
+  apk-native-emulator:
+    needs: [apk-native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the emulator APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apk-native-emulator
+          path: dist
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Boot an emulator and launch the app
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        # `env` is a STEP-level key, not an input of the action. Nested
+        # under `with:` it is an unknown input, and GitHub rejects the
+        # WHOLE workflow for it -- the run fails with zero jobs, and the
+        # only place the reason appears is the web UI.
+        env:
+          TG_NATIVE_UI_ASSERT: "1"
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          script: .github/workflows/apk-smoke.sh
+          disable-animations: true
+      - name: Report the log
+        if: always()
+        run: |
+          timeout 60 adb logcat -d -v brief 2>/dev/null \
+            | grep -iE "FATAL EXCEPTION|AndroidRuntime|Traceback \(most recent call last\)|TgBridge" \
+            | tail -40 || echo "(no fatal error in the log)"
+      # What the app actually drew. A launch check that fails tells you
+      # THAT it failed; the screenshot and the accessibility tree are what
+      # tell you WHY, and they are the only way to see the app without
+      # a device in your hand.
+      - name: Upload what the app drew
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-native-screen
+          path: |
+            dist/apk-launch.png
+            dist/tg-ui.xml
+            dist/screen-*.png
+            dist/screen-*.xml
+          if-no-files-found: ignore
 
   # ----------------------------------------------------------------- release
   # Single release job: the build jobs upload their artifacts; this job
@@ -418,11 +851,12 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
           echo "publishing:"; sed -n '/^assets<</,/^EOF$/p' "$GITHUB_OUTPUT"
-      # Idempotency. `overwrite: true` replaces assets of the same name, but a
-      # re-run that fails halfway leaves the release holding a mix of old and
-      # new files. Delete every asset we are about to publish FIRST, so a
-      # failure mid-attach leaves a release that is visibly incomplete rather
-      # than quietly wrong.
+      # Idempotency comes from the "Remove superseded release assets" step
+      # above, which deletes every asset we are about to publish FIRST: a
+      # re-run that fails halfway then leaves the release visibly incomplete
+      # rather than quietly holding a mix of old and new files. The action's
+      # own `overwrite_files` is not needed for that, and `overwrite` is not
+      # an input the action declares at all -- it was silently ignored.
       - name: Remove superseded release assets
         env:
           GH_REPO: ${{ github.repository }}
@@ -446,7 +880,35 @@ jobs:
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           tag_name: "${{ github.ref_name }}"
+          # The body is PREPENDED to GitHub's generated notes (that is what
+          # the API does when both are given), so the commit list is still
+          # there and the important lines are on top of it.
+          #
+          # UPDATE THIS when the next release is cut. It is here, and not
+          # in a file in the repo, because this job deliberately has no
+          # checkout: it may only download what the build jobs uploaded.
+          body: |
+            **If you installed v1.3.2 on a phone, that app was broken** —
+            it showed a red screen, because the release was published
+            without the GUI's own runtime. This release replaces it.
+            Sorry.
+
+            What else is in here:
+
+            * **The Linux app is new.** It is a native GTK4 interface now
+              rather than a Flutter one, and it is a fraction of the size.
+            * **The updater works again on Linux.** Every dialog in the
+              GTK app had been broken by a GTK4 API change, so "Check for
+              updates" did nothing at all.
+            * **The update download shows a progress bar** instead of
+              going quiet for the length of the download, on every
+              platform.
+            * **The file picker opens.** It was being registered as a
+              widget instead of as a service, so the phone's picker never
+              showed.
+            * **The Android package is a third of the size** it was:
+              139 MB in v1.3.2, 54 MB here. It is one architecture, and
+              the build no longer ships the source tree inside it.
           generate_release_notes: true
           fail_on_unmatched_files: true
-          overwrite: true
           files: ${{ steps.assets.outputs.assets }}

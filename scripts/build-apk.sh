@@ -158,10 +158,108 @@ export PIP_FIND_LINKS="$PWD/wheels"
 export PIP_NO_BUILD_ISOLATION=0
 export PIP_REQUIRE_VIRTUALENV=false
 
+# ------------------------------------------------------- stage a lean app dir
+# `flet build apk` copies the whole python_app_path into the APK as
+# app.zip, and the default app path is the repository root. That shipped
+# the entire git history (2.6 MB of .git/), the Linux x86_64 wheel set
+# (2.3 MB, useless on Android), the test suite and the screenshot folder
+# -- 5.3 MB of the APK that no phone could use.
+#
+# Only the app itself is staged: the entry point, the package, the
+# pyproject that carries [tool.flet], and the licence. PIP_FIND_LINKS
+# above still points at the real wheels/ directory, so the pyaes wheel
+# that serious_python needs is still found.
+STAGE="$PWD/.apk-stage"
+rm -rf "$STAGE"
+mkdir -p "$STAGE"
+cp main.py pyproject.toml LICENSE "$STAGE/"
+cp -r src "$STAGE/src"
+rm -rf "$STAGE"/src/*.egg-info
+find "$STAGE" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+
+# ------------------------------------------------------------------ the icon
+# The app's icon is an SVG (src/telegram_downloader/assets/icon.svg) and
+# flet CANNOT use one: its icon generator drops vector formats and falls
+# back to the Flutter default. So the APK shipped with Flutter's logo on
+# the home screen, which is the worst icon an app can have.
+#
+# It is rasterised here, at build time, from the SVG, so the SVG stays
+# the one source of the icon and the PNG can never drift from it. If the
+# rasteriser is missing the build FAILS rather than shipping the default
+# one: this is the package's actual icon, not a nicety.
+stage_assets() {
+  local dest="$1/assets"
+  mkdir -p "$dest"
+  if ! command -v rsvg-convert >/dev/null 2>&1; then
+    echo "build-apk.sh: rsvg-convert is missing (the package is librsvg2-bin)." >&2
+    echo "  The app's icon is an SVG and flet cannot use one, so without" >&2
+    echo "  this the APK ships with Flutter's default icon." >&2
+    exit 1
+  fi
+  rsvg-convert -w 512 -h 512 src/telegram_downloader/assets/icon.svg \
+    -o "$dest/icon.png"
+  echo "==> the icon: staged assets/icon.png (512x512, from the SVG)"
+}
+stage_assets "$STAGE"
+echo "==> staged app dir: $(du -sh "$STAGE" | cut -f1) (the repo root is $(du -sh . | cut -f1))"
+
+# ------------------------------------------------------------- one ABI only
+# The APK shipped three ABIs: arm64-v8a (every phone from 2017 on),
+# x86_64 (emulators only) and armeabi-v7a (32-bit phones). The other two
+# were 80.6 MB of the 153 MB, and they are dead weight on a device that
+# can only ever run one of them.
+#
+# arm64-v8a is the only ABI that matters for a phone, so that is the one
+# that ships. The emulator still needs an x86_64 APK, and an arm64-only
+# package cannot be installed on an x86_64 emulator -- so a second,
+# x86_64-only build is produced for CI, into its own directory, and never
+# near the artifact people download.
+APK_ARCH="${APK_ARCH:-arm64-v8a}"
+# Set to 1 to also build the x86_64 APK the emulator job installs.
+APK_EMULATOR_ARCH="${APK_EMULATOR_ARCH:-x86_64}"
+
+# --output puts the artifact back at build/apk, where the rest of this
+# script expects it, even though the app path is now the staged copy.
+# (The option is --output; flet's CLI does not accept --output-dir here.)
+#
+# --product is the DISPLAY name: the name under the app's icon on the
+# home screen, the window title and the about box. Without it the name
+# falls back to --project, which is the Python module
+# ("telegram_downloader.gui") -- so the app on a phone was called
+# "Telegram_download.gy", which is a developer's file name and not
+# something a person should have to read.
 if [ "${1:-}" = "--debug" ]; then
-  flet build apk --project telegram_downloader.gui --module-name main --flutter-build-args=--debug --yes
+  flet build apk "$STAGE" --project telegram_downloader.gui --module-name main \
+    --product "Telegram Downloader" \
+    --arch "$APK_ARCH" --output "$PWD/build/apk" \
+    --flutter-build-args=--debug --yes
 else
-  flet build apk --project telegram_downloader.gui --module-name main --yes
+  flet build apk "$STAGE" --project telegram_downloader.gui --module-name main \
+    --product "Telegram Downloader" \
+    --arch "$APK_ARCH" --output "$PWD/build/apk" --yes
+fi
+rm -rf "$STAGE"
+
+# The emulator's APK, if asked for. The Flutter/Gradle caches are warm from
+# the build above, so this is a rebuild of one ABI rather than a second
+# cold build.
+if [ "${APK_BUILD_EMULATOR:-0}" = "1" ]; then
+  echo "==> building the $APK_EMULATOR_ARCH APK for the emulator"
+  rm -rf "$STAGE"
+  mkdir -p "$STAGE"
+  cp main.py pyproject.toml LICENSE "$STAGE/"
+  cp -r src "$STAGE/src"
+  rm -rf "$STAGE"/src/*.egg-info
+  find "$STAGE" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+  stage_assets "$STAGE"
+  flet build apk "$STAGE" --project telegram_downloader.gui \
+    --module-name main --product "Telegram Downloader" \
+    --arch "$APK_EMULATOR_ARCH" \
+    --output "$PWD/build/apk-emulator" --yes
+  rm -rf "$STAGE"
+  mkdir -p dist/apk-emulator
+  find build/apk-emulator -maxdepth 1 -name '*.apk' -exec cp {} dist/apk-emulator/ \;
+  rm -rf build/apk-emulator
 fi
 
 # --------------------------------------------- move artifacts out of build/

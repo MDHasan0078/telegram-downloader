@@ -58,3 +58,14 @@ release-signing.key.pem
 # --require-hashes, so those files are the end user's entire trust root. If
 # either ever stops being committed, the .deb build must fail loudly (see the
 # completeness checks in scripts/build-deb.sh) rather than fall back to PyPI.
+
+# flet build apk stages a trimmed copy of the app here (scripts/build-apk.sh)
+.apk-stage/
+
+# The native Android app (android/). `build/` above already covers the Gradle
+# build directories; these are the rest of Gradle's and the Kotlin plugin's
+# local state. local.properties points at the developer's own Android SDK.
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/captures/

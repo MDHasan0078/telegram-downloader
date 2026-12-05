@@ -110,12 +110,14 @@ def _page_service(page, cls):
     """Return a page-level flet *Service*, created once per page.
 
     In flet 0.86 `ft.FilePicker` (and friends) derive from `Service`, not from
-    the visual `Control` tree. `Service.init()` self-registers under
-    `Page._services`, so it must be mounted on the page -- putting it in
-    `page.overlay` also tells the Flutter client to render it as a visual,
-    which produces a full-height `Unknown control: FilePicker` error stripe
-    and a picker that never opens. Caching per page avoids re-registering on
-    every click.
+    the visual `Control` tree. A service belongs on `page.services` -- the
+    list the root view carries so the client can build the service binding.
+
+    `page.add(svc)` is the trap: it registers the service AND puts it in the
+    visual tree, so the Flutter client tries to render it as a widget and
+    answers with a full-height "Unknown control: FilePicker" error stripe
+    while the picker itself never opens. Caching per page avoids
+    re-registering on every click.
     """
     cache = getattr(page, "_flet_services", None)
     if cache is None:
@@ -128,8 +130,28 @@ def _page_service(page, cls):
     if svc is None:
         svc = cls()
         cache[cls] = svc
-        page.add(svc)
+        page.services.append(svc)
+        try:
+            page.update()
+        except Exception:
+            pass
     return svc
+
+
+def _desktop_client() -> bool:
+    """Is the Flet desktop client importable?
+
+    The desktop GUI is rendered by a separate `flet-desktop` package that
+    carries the Flutter client binary. It is NOT a dependency of `flet`
+    itself -- only of its `desktop` extra -- so an install that was made
+    from the `gui` extra has no client, and flet will reach for PyPI to
+    get one. This checks without triggering that.
+    """
+    try:
+        import importlib.util
+        return importlib.util.find_spec("flet_desktop") is not None
+    except Exception:
+        return False
 
 
 def app_logo_src() -> str | None:
@@ -239,22 +261,31 @@ def run_gui(port=None, view=None):
                 pass
         return c
 
-    # page id -> SnackBar (flet 0.86 has no page.snack_bar)
-    _snackbars: dict = {}
-
     def snack(page, msg: str, error: bool = False):
-        # Surface fill and shape come from ui.theme()'s snackbar_theme; only
-        # the text colour distinguishes a failure from a confirmation.
+        """Show a transient message at the bottom of the window.
+
+        flet 0.86 made SnackBar a DialogControl: it is shown with
+        page.show_dialog(), NOT by appending it to page.overlay and
+        setting open=True. The old pattern still hands the control to the
+        client and still "succeeds" -- there is no exception, no error,
+        nothing in the log -- so it fails SILENTLY and the message is
+        never rendered.
+
+        That is why pressing "Check for updates" appeared to do nothing
+        at all: every path through the updater reports its result through
+        this function, so the button spun, the network call completed, and
+        the answer was never displayed. An AlertDialog still works from
+        page.overlay (the client renders it as a plain dialog); a
+        SnackBar does not, because it needs the dialog stack to get the
+        snackbar treatment.
+
+        Surface fill and shape come from ui.theme()'s snackbar_theme; only
+        the text colour distinguishes a failure from a confirmation.
+        """
         try:
-            sb = _snackbars.get(id(page))
-            if sb is None:
-                sb = ft.SnackBar(ui.text(""))
-                _snackbars[id(page)] = sb
-                page.overlay.append(sb)
-            sb.content = ui.text(msg, color=(ft.Colors.ERROR if error
-                                             else ft.Colors.TERTIARY))
-            sb.open = True
-            page.update()
+            sb = ft.SnackBar(ui.text(msg, color=(ft.Colors.ERROR if error
+                                             else ft.Colors.TERTIARY)))
+            page.show_dialog(sb)
         except Exception:
             pass
 
@@ -1482,13 +1513,20 @@ def run_gui(port=None, view=None):
                 except Exception:
                     pass
                 return
-            snack(page, f"Downloading {asset.name}...")
             try:
                 token = os.environ.get("GITHUB_TOKEN") or ""
-                dest = await asyncio.to_thread(
-                    updates.download_asset, asset,
-                    ensure_download_dir(load_settings()), info.latest_version,
-                    token or None)
+
+                async def _download(progress_cb):
+                    # On a worker thread: the download is blocking, and the
+                    # bar is painted by the poller on this event loop, so
+                    # the two must not share a thread.
+                    return await asyncio.to_thread(
+                        updates.download_asset, asset,
+                        ensure_download_dir(load_settings()),
+                        info.latest_version, token or None,
+                        progress=progress_cb)
+
+                dest = await download_progress_dialog(page, asset, _download)
             except Exception as exc:
                 snack(page, f"Download failed: {exc}", error=True)
                 return
@@ -1643,6 +1681,13 @@ def run_gui(port=None, view=None):
                 rows_data = deps_mod.check_all()
             rows: list = []
             for d in rows_data:
+                # A dependency that does not apply to this platform is
+                # not listed. On a phone there is no shell and no package
+                # manager, so a MISSING badge for ffmpeg or cryptg is an
+                # alarm about something the user cannot act on -- and the
+                # app does not even offer the feature that would need it.
+                if not getattr(d, "applicable", True):
+                    continue
                 row = ui.list_row(
                     leading=ui.state_dot(ui.STATUS_DONE if d.ok
                                          else ui.STATUS_FAILED, size=9),
@@ -2034,6 +2079,57 @@ def run_gui(port=None, view=None):
         )
         _show_dlg(page, dlg)
         return bool(await fut)
+
+    async def download_progress_dialog(page, asset, download):
+        """Show the download with a live progress bar, and return the path.
+
+        The download runs on a worker thread, so the bar is painted by a
+        poller on the event loop reading a plain dict the thread writes to.
+        The worker never touches a control.
+
+        `download` is a callable that takes a progress callback and returns
+        the downloaded path.
+        """
+        state = {"done": 0, "total": None, "failed": None}
+        bar = ui.progress(None, expand=True)          # indeterminate
+        detail = ui.text("Starting…", role=ui.ROLE_META)
+
+        def _on_progress(done: int, total):
+            state["done"] = done
+            state["total"] = total
+
+        async def _poll():
+            while True:
+                done, total = state["done"], state["total"]
+                if total:
+                    bar.value = min(1.0, done / total)
+                    detail.value = (f"{format_bytes(done)} of "
+                                    f"{format_bytes(total)}")
+                else:
+                    bar.value = None
+                    detail.value = f"{format_bytes(done)} downloaded"
+                try:
+                    bar.update()
+                    detail.update()
+                except Exception:
+                    pass
+                await asyncio.sleep(0.25)
+
+        dlg = ft.AlertDialog(
+            title=ui.text("Downloading the update", role=ui.ROLE_TITLE),
+            icon=ft.Icon(ft.Icons.DOWNLOAD),
+            content=ui.stack([bar, detail], spacing=ui.S2),
+        )
+        _show_dlg(page, dlg)
+        poller = asyncio.create_task(_poll())
+        try:
+            return await download(_on_progress)
+        finally:
+            poller.cancel()
+            try:
+                _hide_dlg(page, dlg)
+            except Exception:
+                pass
 
     async def update_dialog(page, info) -> str:
         """Update-available dialog. Returns 'later' | 'page' | 'download'."""
@@ -2435,14 +2531,27 @@ def run_gui(port=None, view=None):
         _set_selected_index(start_idx)
         body_content.content = views[start_idx]
 
-        page.add(ft.Column(
-            [
-                top_bar,
-                body,
-                dl_bar,
-            ],
-            expand=True,
-            spacing=0,
+        # The SafeArea is what keeps the phone's status bar OFF the top
+        # bar. The page's own padding is 0 (the app draws its own chrome
+        # edge to edge), so without it the top bar starts at the very top
+        # of the screen and the clock and the battery sit on top of the
+        # brand and the tabs.
+        #
+        # It is a no-op on a desktop, where there is no system bar to
+        # avoid, so the same code is right on both.
+        page.add(ft.SafeArea(
+            content=ft.Column(
+                [
+                    top_bar,
+                    body,
+                    dl_bar,
+                ],
+                expand=True,
+                spacing=0,
+            ),
+            # Keep the bottom inset when the keyboard opens, so the
+            # layout does not jump as the link field is typed into.
+            maintain_bottom_view_padding=True,
         ))
 
         # -- Responsive: re-layout on window resize (phone/tablet/desktop) ---
@@ -2488,9 +2597,43 @@ def run_gui(port=None, view=None):
     # `view` exists so the GUI can be served over HTTP on a headless machine
     # (Codespaces, CI, a container): without it flet opens a desktop window and
     # dies when there is no display. Left None, behaviour is unchanged.
+    #
+    # upload_dir is what makes the FILE PICKER work in the web build.
+    # The desktop and Android clients hand back a real path on the machine
+    # that picked the file, so they never need it. The web client has no
+    # filesystem, so it uploads the picked file to the server and fills in
+    # the path from the response -- and with no upload storage configured
+    # that upload goes nowhere. The picker then returns a FilePickerFile
+    # whose `path` is None, which the caller has to treat as a failure.
+    # See flet's own note: "To enable built-in upload storage, provide the
+    # upload_dir argument to ft.run()".
+    try:
+        import tempfile
+        _upload_dir = tempfile.mkdtemp(prefix="tgdl-uploads-")
+    except Exception:
+        _upload_dir = None
+
     if view is not None:
-        ft.app(target=_main, port=port, view=view)
+        ft.app(target=_main, port=port, view=view, upload_dir=_upload_dir)
     elif port:
-        ft.app(target=_main, port=port)
+        ft.app(target=_main, port=port, upload_dir=_upload_dir)
     else:
-        ft.app(target=_main)
+        # A desktop app needs the flet-desktop client. When it is missing,
+        # flet PIP-INSTALLS IT FROM PyPI on the spot -- which breaks the
+        # .deb's whole hermetic install (--no-index, --require-hashes, "no
+        # PyPI, ever") and, with the current flet-web, crashes anyway with
+        # "FastAPI.__init__() got an unexpected keyword argument
+        # 'openapi_prefix'".
+        #
+        # The embedded runtimes (Android sets FLET_PLATFORM=android) use
+        # their own transport and never want the desktop client, so the
+        # check is skipped for them.
+        if not os.environ.get("FLET_PLATFORM") and not _desktop_client():
+            sys.stderr.write(
+                "tg-dl: the desktop GUI needs the Flet desktop client, "
+                "which is not installed.\n"
+                "  It is NOT downloaded automatically: that would break "
+                "the hermetic install this package is built for.\n"
+                "  Install it with:  pip install 'flet[desktop]==0.86.5'\n")
+            raise SystemExit(2)
+        ft.app(target=_main, upload_dir=_upload_dir)
